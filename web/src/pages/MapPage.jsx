@@ -1,4 +1,6 @@
 import * as React from "react";
+import { Link } from "react-router-dom";
+import "./map-viewport.css";
 import {
   MapContainer,
   TileLayer,
@@ -6,10 +8,14 @@ import {
   Marker,
   Popup,
   CircleMarker,
+  ZoomControl,
   useMap,
 } from "react-leaflet";
 import L from "leaflet";
 import {
+  ArrowLeft,
+  PanelLeftClose,
+  PanelLeftOpen,
   Loader2,
   Crosshair,
   Share2,
@@ -64,15 +70,29 @@ const END_ICON = pinIcon("oklch(0.68 0.19 25)", "B");
 /** Intermediate stops are numbered 1..n between A and B. */
 const stopIcon = (n) => pinIcon("oklch(0.72 0.15 224)", String(n));
 
-function FitBounds({ points }) {
+function FitBounds({ points, panelRef, plannerOpen }) {
   const map = useMap();
   React.useEffect(() => {
     if (!points?.length) return;
-    map.fitBounds(
-      points.map((p) => [p.lat, p.lng]),
-      { padding: [56, 56], maxZoom: 16 },
-    );
-  }, [points, map]);
+    const fit = () => {
+      map.invalidateSize({ pan: false });
+      const mapRect = map.getContainer().getBoundingClientRect();
+      const panel = panelRef.current?.getBoundingClientRect();
+      const desktop = window.matchMedia("(min-width: 768px)").matches;
+      const left = desktop && panel ? Math.ceil(panel.right - mapRect.left) + 24 : 32;
+      const top = !desktop && panel ? Math.ceil(panel.bottom - mapRect.top) + 24 : 32;
+      map.fitBounds(
+        points.map((p) => [p.lat, p.lng]),
+        { paddingTopLeft: [left, top], paddingBottomRight: [72, 72], maxZoom: 16 },
+      );
+    };
+    const frame = requestAnimationFrame(fit);
+    window.addEventListener("resize", fit);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", fit);
+    };
+  }, [points, map, panelRef, plannerOpen]);
   return null;
 }
 
@@ -131,8 +151,9 @@ export default function MapPage() {
   );
   const layer = getLayer(layerId);
 
-  // Which side panel is showing on mobile, where the map takes the full width.
   const [panel, setPanel] = React.useState("route");
+  const [plannerOpen, setPlannerOpen] = React.useState(true);
+  const panelRef = React.useRef(null);
 
   const [navigating, setNavigating] = React.useState(false);
   const [travelMode, setTravelMode] = React.useState(
@@ -305,24 +326,142 @@ export default function MapPage() {
   }
 
   return (
-    <div className="animate-rise space-y-4 sm:space-y-5">
-      <header className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Safe route</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            We score several candidate paths and draw the safest one.
-          </p>
-        </div>
-        <Button variant="outline" onClick={share} className="shrink-0">
-          <Share2 className="size-4" />
-          <span className="hidden sm:inline">Share my location</span>
-          <span className="sm:hidden">Share</span>
-        </Button>
-      </header>
+    <div className="route-viewport">
+      <div className="route-map absolute inset-0 isolate" aria-label="Route map">
+    <MapContainer
+      center={[here.lat, here.lng]}
+      zoom={14}
+      scrollWheelZoom
+      zoomControl={false}
+      className={cn("size-full", layer.invertInDark && "map-invert")}
+    >
+      <ZoomControl position="bottomright" />
+      <TileLayer
+        key={layer.id}
+        attribution={layer.attribution}
+        url={layer.url}
+        maxZoom={layer.maxZoom}
+      />
 
-      {/* Top Route Planner & SOS Row (Occupies Full Screen Width) */}
-      <div className="flex flex-col sm:flex-row items-stretch gap-3 w-full">
-        <Card className="flex-1 min-w-0 p-3 sm:p-4 border border-border/80 shadow-sm bg-card/95 backdrop-blur">
+      {showGrid
+        ? grid.map((p, i) => {
+            const s = normalizeScore(p.score);
+            return (
+              <CircleMarker
+                key={i}
+                center={[p.lat, p.lng]}
+                radius={7}
+                pathOptions={{
+                  color: "transparent",
+                  fillColor: BAND_META[safetyBand(s)].color,
+                  fillOpacity: 0.32,
+                }}
+              />
+            );
+          })
+        : null}
+
+      {segments.map((seg, i) => (
+        <Polyline
+          key={i}
+          positions={seg.positions}
+          pathOptions={{ color: seg.color, weight: 6, opacity: 0.9, lineCap: "round" }}
+        />
+      ))}
+
+      {position ? (
+        <CircleMarker
+          center={[position.lat, position.lng]}
+          radius={8}
+          pathOptions={{
+            color: "oklch(0.7 0.17 292)",
+            fillColor: "oklch(0.7 0.17 292)",
+            fillOpacity: 1,
+            weight: 3,
+          }}
+        >
+          <Popup>You are here</Popup>
+        </CircleMarker>
+      ) : null}
+
+      {resolvedStops.map((stop, i) => {
+        // A live row is already drawn as the "you are here" dot, so it
+        // needs no extra pin stacked on top of it.
+        if (!stop || stop.live) return null;
+        const isStart = i === 0;
+        const isEnd = i === waypoints.length - 1;
+        return (
+          <Marker
+            key={waypoints[i].id}
+            position={[stop.lat, stop.lng]}
+            icon={isStart ? START_ICON : isEnd ? END_ICON : stopIcon(i)}
+          >
+            <Popup>
+              <strong>{isStart ? "Start" : isEnd ? "Destination" : `Stop ${i}`}</strong>
+              {stop.label ? <div>{stop.label}</div> : null}
+            </Popup>
+          </Marker>
+        );
+      })}
+
+      <FitBounds points={route?.route} panelRef={panelRef} plannerOpen={plannerOpen} />
+      <Recenter position={position} trigger={recenterTick} />
+      <ResizeHandler dep={panel} />
+    </MapContainer>
+
+    {/* Floating controls sit above Leaflet's own panes (z-index 400). */}
+    <div className="route-map-controls pointer-events-none absolute z-[500] flex items-end justify-between gap-2">
+      <div className="surface pointer-events-auto flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border/70 px-2.5 py-1.5 text-[11px] sm:px-3 sm:py-2 sm:text-xs">
+        {["safe", "caution", "risk"].map((b) => (
+          <span key={b} className="flex items-center gap-1.5">
+            <span
+              className="size-2 shrink-0 rounded-full"
+              style={{ background: BAND_META[b].color }}
+            />
+            <span className="text-muted-foreground">{BAND_META[b].label}</span>
+          </span>
+        ))}
+      </div>
+
+      <div className="pointer-events-auto flex flex-col items-end gap-2">
+        <SosButton position={position ?? FALLBACK_POSITION} kind="safety" size={48} />
+        <LayerSwitcher value={layerId} onChange={setLayerId} />
+        <Button
+          variant="outline"
+          size="icon"
+          className="shadow-lg"
+          onClick={() => setRecenterTick((t) => t + 1)}
+          aria-label="Recenter on my location"
+          title="Recenter on my location"
+        >
+          <Crosshair className="size-4" />
+        </Button>
+      </div>
+    </div>
+      </div>
+
+      <aside className="route-planner-overlay" ref={panelRef} aria-label="Route controls">
+        <div className="flex min-w-0 shrink-0 items-center justify-between gap-2 rounded-xl border border-border bg-card p-2 shadow-md">
+          <Button asChild variant="ghost" size="icon-sm">
+            <Link to="/" aria-label="Back to dashboard"><ArrowLeft className="size-4" /></Link>
+          </Button>
+          <h1 className="min-w-0 flex-1 truncate text-sm font-semibold">Safe route</h1>
+          <Button variant="ghost" size="icon-sm" onClick={share} aria-label="Share my location">
+            <Share2 className="size-4" />
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            aria-expanded={plannerOpen}
+            aria-controls="route-planner-content"
+            onClick={() => setPlannerOpen((open) => !open)}
+          >
+            {plannerOpen ? <PanelLeftClose className="size-4" /> : <PanelLeftOpen className="size-4" />}
+            {plannerOpen ? "Hide planner" : "Show planner"}
+          </Button>
+        </div>
+        <div id="route-planner-content" hidden={!plannerOpen} className="route-planner-content">
+        <Card className="p-3 border border-border/80 shadow-sm bg-card">
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2">
               <div
@@ -381,21 +520,10 @@ export default function MapPage() {
             {geoError ? <p className="text-xs text-muted-foreground">{geoError}</p> : null}
           </div>
         </Card>
-
-        {/* Top-Right Emergency SOS Card */}
-        <Card className="shrink-0 w-full sm:w-64 min-w-[200px] flex flex-col items-center justify-center p-3 border border-destructive/30 bg-card/95 shadow-sm">
-          <span className="text-[10px] font-bold text-destructive uppercase tracking-wider mb-1.5">
-            Emergency SOS
-          </span>
-          <SosButton position={position ?? FALLBACK_POSITION} kind="safety" size={76} />
-        </Card>
-      </div>
-
-      {/* Panel switcher — only meaningful below lg, where panels stack. */}
-      <div className="flex gap-1 rounded-lg border border-border/70 bg-muted/40 p-1 lg:hidden">
+      <div className="flex gap-1 rounded-lg border border-border/70 bg-card p-1">
         {[
           { id: "route", label: "Summary", icon: RouteIcon },
-          { id: "area", label: "Area Details", icon: Compass },
+          { id: "area", label: "Area details", icon: Compass },
         ].map(({ id, label, icon: Icon }) => (
           <button
             key={id}
@@ -416,10 +544,8 @@ export default function MapPage() {
         ))}
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(320px,360px)_1fr] lg:gap-5">
-        {/* ---- Side column ---- */}
         <div className="space-y-4">
-          <div className={cn(panel === "route" ? "block" : "hidden", "space-y-4 lg:block")}>
+          <div className={cn(panel === "route" ? "block" : "hidden", "space-y-4")}>
             {route ? (
               <Card>
                 <CardHeader className="flex-row items-center justify-between space-y-0">
@@ -548,124 +674,13 @@ export default function MapPage() {
             ) : null}
           </div>
 
-          <div className={cn(panel === "area" ? "block" : "hidden", "lg:block")}>
+          <div className={cn(panel === "area" ? "block" : "hidden")}>
             <AreaPanel position={placedStops.at(-1) ?? position ?? FALLBACK_POSITION} />
           </div>
         </div>
 
-        {/* ---- Map ---- */}
-        <Card className="overflow-hidden p-0 lg:order-none">
-          <div className="relative h-[58vh] min-h-[360px] sm:h-[64vh] lg:h-[calc(100dvh-11rem)] lg:min-h-[560px]">
-            <MapContainer
-              center={[here.lat, here.lng]}
-              zoom={14}
-              scrollWheelZoom
-              className={cn("size-full", layer.invertInDark && "map-invert")}
-            >
-              <TileLayer
-                key={layer.id}
-                attribution={layer.attribution}
-                url={layer.url}
-                maxZoom={layer.maxZoom}
-              />
-
-              {showGrid
-                ? grid.map((p, i) => {
-                    const s = normalizeScore(p.score);
-                    return (
-                      <CircleMarker
-                        key={i}
-                        center={[p.lat, p.lng]}
-                        radius={7}
-                        pathOptions={{
-                          color: "transparent",
-                          fillColor: BAND_META[safetyBand(s)].color,
-                          fillOpacity: 0.32,
-                        }}
-                      />
-                    );
-                  })
-                : null}
-
-              {segments.map((seg, i) => (
-                <Polyline
-                  key={i}
-                  positions={seg.positions}
-                  pathOptions={{ color: seg.color, weight: 6, opacity: 0.9, lineCap: "round" }}
-                />
-              ))}
-
-              {position ? (
-                <CircleMarker
-                  center={[position.lat, position.lng]}
-                  radius={8}
-                  pathOptions={{
-                    color: "oklch(0.7 0.17 292)",
-                    fillColor: "oklch(0.7 0.17 292)",
-                    fillOpacity: 1,
-                    weight: 3,
-                  }}
-                >
-                  <Popup>You are here</Popup>
-                </CircleMarker>
-              ) : null}
-
-              {resolvedStops.map((stop, i) => {
-                // A live row is already drawn as the "you are here" dot, so it
-                // needs no extra pin stacked on top of it.
-                if (!stop || stop.live) return null;
-                const isStart = i === 0;
-                const isEnd = i === waypoints.length - 1;
-                return (
-                  <Marker
-                    key={waypoints[i].id}
-                    position={[stop.lat, stop.lng]}
-                    icon={isStart ? START_ICON : isEnd ? END_ICON : stopIcon(i)}
-                  >
-                    <Popup>
-                      <strong>{isStart ? "Start" : isEnd ? "Destination" : `Stop ${i}`}</strong>
-                      {stop.label ? <div>{stop.label}</div> : null}
-                    </Popup>
-                  </Marker>
-                );
-              })}
-
-              <FitBounds points={route?.route} />
-              <Recenter position={position} trigger={recenterTick} />
-              <ResizeHandler dep={panel} />
-            </MapContainer>
-
-            {/* Floating controls sit above Leaflet's own panes (z-index 400). */}
-            <div className="pointer-events-none absolute inset-x-2 bottom-2 z-[500] flex items-end justify-between gap-2 sm:inset-x-3 sm:bottom-3">
-              <div className="surface pointer-events-auto flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border/70 px-2.5 py-1.5 text-[11px] sm:px-3 sm:py-2 sm:text-xs">
-                {["safe", "caution", "risk"].map((b) => (
-                  <span key={b} className="flex items-center gap-1.5">
-                    <span
-                      className="size-2 shrink-0 rounded-full"
-                      style={{ background: BAND_META[b].color }}
-                    />
-                    <span className="text-muted-foreground">{BAND_META[b].label}</span>
-                  </span>
-                ))}
-              </div>
-
-              <div className="pointer-events-auto flex flex-col gap-2">
-                <LayerSwitcher value={layerId} onChange={setLayerId} />
-                <Button
-                  variant="outline"
-                  size="icon"
-                  className="shadow-lg"
-                  onClick={() => setRecenterTick((t) => t + 1)}
-                  aria-label="Recenter on my location"
-                  title="Recenter on my location"
-                >
-                  <Crosshair className="size-4" />
-                </Button>
-              </div>
-            </div>
-          </div>
-        </Card>
-      </div>
+        </div>
+      </aside>
     </div>
   );
 }

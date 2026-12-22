@@ -1,0 +1,56 @@
+/* Only the Route screen owns the viewport. Dashboard and other pages keep
+   their existing shell. Use dvh so phone browser chrome does not clip it. */
+.route-viewport {
+  position: relative;
+  isolation: isolate;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--background);
+}
+
+.route-planner-overlay {
+  position: absolute;
+  z-index: 600;
+  top: max(0.75rem, env(safe-area-inset-top));
+  left: max(0.75rem, env(safe-area-inset-left));
+  right: max(0.75rem, env(safe-area-inset-right));
+  max-height: 48vh;
+  max-height: 48dvh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.route-planner-content {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 0.85rem;
+}
+.route-planner-content:not([hidden]) > * + * { margin-top: 0.5rem; }
+
+.route-map-controls {
+  left: max(0.75rem, env(safe-area-inset-left));
+  right: max(0.75rem, env(safe-area-inset-right));
+  bottom: calc(1.6rem + env(safe-area-inset-bottom));
+}
+
+.route-map .leaflet-bottom {
+  bottom: env(safe-area-inset-bottom);
+}
+.route-map .leaflet-right {
+  right: env(safe-area-inset-right);
+}
+.route-map .leaflet-control-zoom {
+  margin-bottom: 13rem;
+}
+
+@media (min-width: 768px) {
+  .route-planner-overlay {
+    right: auto;
+    width: min(24rem, 45vw);
+    max-height: calc(100vh - 6rem);
+    max-height: calc(100dvh - 6rem);
+  }
+}
