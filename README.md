@@ -2,6 +2,8 @@
 
 > **Night & Travel Safety Companion** — Safest-route navigation, press-and-hold SOS, unified Friends Navigator, 5s timestamped evidence camera, highway accident rescue, and a human-verified continual learning safety grid.
 
+**Live application:** [pro-tego.vercel.app](https://pro-tego.vercel.app)
+
 ---
 
 ## 🚀 Quick Start
