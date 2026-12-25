@@ -1,10 +1,13 @@
 import * as React from "react";
-import { MapContainer, TileLayer, Polyline, CircleMarker, useMap } from "react-leaflet";
+import { createPortal } from "react-dom";
+import { MapContainer, TileLayer, Polyline, Circle, CircleMarker, useMap } from "react-leaflet";
 import L from "leaflet";
-import { X, Volume2, VolumeX, Crosshair, TriangleAlert, Flag } from "lucide-react";
+import { X, Volume2, VolumeX, Crosshair, TriangleAlert, Flag, LocateFixed } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManeuverIcon } from "@/components/ManeuverIcon";
 import { getLayer } from "@/lib/mapLayers";
+import { SosButton } from "@/components/SosButton";
+import { useFullscreenRoute } from "@/lib/useFullscreenRoute";
 import {
   buildRouteIndex,
   locateOnRoute,
@@ -153,14 +156,31 @@ function SmoothWalker({ target, follow, recenter, onUserPan }) {
   return null;
 }
 
+/** A coarse GPS fix is shown as a raw location plus its uncertainty radius, never as a turn cue. */
+function CoarseLocation({ position, accuracy, follow, recenter }) {
+  const map = useMap();
+  React.useEffect(() => {
+    if (follow && position) map.panTo([position.lat, position.lng], { animate: false });
+  }, [map, position?.lat, position?.lng, follow, recenter]);
+  if (!position) return null;
+  const center = [position.lat, position.lng];
+  return <>
+    {Number.isFinite(accuracy) ? <Circle center={center} radius={accuracy} pathOptions={{color:"#766ef1", fillOpacity:0.12, weight:1}} /> : null}
+    <CircleMarker center={center} radius={6} pathOptions={{color:"#fff", fillColor:"#766ef1", fillOpacity:0.8, weight:2}} />
+  </>;
+}
+
 /**
- * Live navigation within the original route map.
+ * Dedicated in-app navigation screen, shown only after the route preview's Start action.
  *
  * Takes the live GPS position from the parent, projects it onto the route, and
  * shows the current maneuver with a live distance countdown — the map-follows-you,
  * voice-prompted experience rather than a static list of directions.
  */
-export function NavigationView({ route, position, accuracy, layerId, onExit, onReroute, routing, error }) {
+export function NavigationView({ route, position, accuracy, geoError, onRetryLocation, layerId, onExit, onReroute, routing, error }) {
+  useFullscreenRoute();
+  const reliableFix = position && Number.isFinite(accuracy) && accuracy <= 50;
+  const livePosition = reliableFix ? position : null;
   const offRouteFixes = React.useRef({ count: 0, lastFix: null, lastAttempt: 0 });
   const [recenter, setRecenter] = React.useState(0);
 
@@ -177,8 +197,8 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
   );
 
   const located = React.useMemo(
-    () => locateOnRoute(index, position),
-    [index, position?.lat, position?.lng],
+    () => locateOnRoute(index, livePosition),
+    [index, livePosition?.lat, livePosition?.lng],
   );
 
   const nav = React.useMemo(() => {
@@ -197,20 +217,20 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
   React.useEffect(() => {
     const state = offRouteFixes.current;
     // Count only successive GPS samples, not renders or network changes.
-    if (!position) {
+    if (!livePosition) {
       state.count = 0;
       state.lastFix = null;
       return;
     }
-    if (state.lastFix === position) return;
-    state.lastFix = position;
+    if (state.lastFix === livePosition) return;
+    state.lastFix = livePosition;
     const result = shouldReroute(state, nav?.offRouteM, accuracy, Date.now(), routing);
     state.count = result.count;
     if (result.reroute) {
       state.lastAttempt = Date.now();
       onReroute();
     }
-  }, [position, accuracy, nav?.offRouteM, routing, onReroute]);
+  }, [livePosition, accuracy, nav?.offRouteM, routing, onReroute]);
 
   /*
    * Draw the walker on the route rather than at the raw fix. GPS wanders 10-30m
@@ -219,11 +239,10 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
    * geometry too — steadier than a phone compass at walking pace.
    */
   const snapped = React.useMemo(() => {
-    if (!index || !nav) return position ? { ...position, bearing: 0 } : null;
-    // Too far off to trust the projection — show where they actually are.
-    if (nav.offRouteM > OFF_ROUTE_M) return position ? { ...position, bearing: 0 } : null;
+    if (!livePosition) return null;
+    if (!index || !nav || nav.offRouteM > OFF_ROUTE_M) return { ...livePosition, bearing: 0 };
     return pointAtDistance(index, nav.along);
-  }, [index, nav?.along, nav?.offRouteM, position?.lat, position?.lng]);
+  }, [index, nav?.along, nav?.offRouteM, livePosition?.lat, livePosition?.lng]);
 
 
   React.useEffect(() => {
@@ -244,7 +263,10 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
   );
 
   React.useEffect(() => {
-    if (!nav?.step) return;
+    if (!nav?.step || nav.offRouteM > OFF_ROUTE_M) {
+      window.speechSynthesis?.cancel();
+      return;
+    }
     // Announce once when a maneuver becomes current, then again on approach.
     if (spokenFor.current.index !== nav.stepIndex) {
       spokenFor.current = { index: nav.stepIndex, near: false };
@@ -257,7 +279,7 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
       spokenFor.current.near = true;
       speak(plain(nav.step.text));
     }
-  }, [nav?.stepIndex, nav?.distanceToStepM, nav?.step, speak]);
+  }, [nav?.stepIndex, nav?.distanceToStepM, nav?.step, nav?.offRouteM, speak]);
 
   React.useEffect(() => {
     if (nav?.arrived) speak("You have arrived at your destination.");
@@ -297,61 +319,70 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
     [route],
   );
 
-  const destination = route?.route?.[route.route.length - 1];
+  const destination = route?.route?.at(-1);
+  const routeStart = route?.route?.[0];
   const offRoute = nav && nav.offRouteM > OFF_ROUTE_M;
-  const stepText = nav?.step ? plain(nav.step.text) : "Follow the route";
+  const waitingForFix = !livePosition;
+  const locationHint = geoError || (position
+    ? (Number.isFinite(accuracy) ? `Location accuracy is about ${Math.round(accuracy)} m. Waiting for a clearer GPS fix.` : "Waiting for a more accurate GPS fix.")
+    : "Waiting for your current location.");
+  const focusExit = React.useRef(null);
+  const exitRef = React.useRef(onExit);
+  exitRef.current = onExit;
+  React.useEffect(() => {
+    const background = document.getElementById("root");
+    const alreadyInert = background?.hasAttribute("inert");
+    background?.setAttribute("inert", "");
+    focusExit.current?.focus();
+    const onKey = (event) => { if (event.key === "Escape") exitRef.current(); };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (!alreadyInert) background?.removeAttribute("inert");
+    };
+  }, []);
 
-  return (
-    <div className="absolute inset-0 flex min-h-0 flex-col overflow-hidden bg-background">
-      {/* ---- Maneuver banner ---- */}
-      <div className="shrink-0 bg-primary px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 text-primary-foreground">
-        <div className="mx-auto flex w-full max-w-3xl items-center gap-4">
-          <ManeuverIcon
-            type={nav?.step?.type}
-            modifier={nav?.step?.modifier}
-            className="size-10 shrink-0 sm:size-12"
-          />
-          <div className="min-w-0 flex-1">
-            <p className="tnum text-2xl leading-none font-semibold sm:text-3xl">
-              {nav?.arrived ? "Arrived" : formatMeters(nav?.distanceToStepM)}
-            </p>
-            <p className="mt-1.5 truncate text-sm sm:text-base">{stepText}</p>
-          </div>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={onExit}
-            aria-label="Exit navigation"
-            className="shrink-0 text-primary-foreground hover:bg-white/15"
-          >
-            <X className="size-5" />
-          </Button>
+  // A portal guarantees app-wide navigation appears above the dashboard and
+  // keeps it out of the ordinary page layout. It does not request browser fullscreen.
+  return createPortal(
+    <section role="dialog" aria-modal="true" aria-label="Active navigation" className="fixed inset-0 z-[100] isolate flex min-h-0 flex-col overflow-hidden bg-background">
+      {/* The only maneuver displayed is the next one, without the instruction list. */}
+      <div className="shrink-0 bg-primary text-primary-foreground px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3">
+        <div className="mx-auto flex w-full max-w-3xl items-center gap-4" aria-live="polite">
+          {waitingForFix ? (
+            <>
+              <LocateFixed className="size-10 shrink-0" aria-hidden />
+              <div className="min-w-0 flex-1">
+                <p className="text-lg font-semibold">{position ? "Improving GPS accuracy" : "GPS needed"}</p>
+                <p role="status" className="text-sm">{locationHint}</p>
+              </div>
+              <Button variant="secondary" size="sm" onClick={onRetryLocation}>Retry GPS</Button>
+            </>
+          ) : nav?.arrived ? (
+            <><Flag className="size-10" aria-hidden /><p className="text-2xl font-semibold">Arrived</p></>
+          ) : nav?.step && !offRoute ? (
+            <>
+              <div role="img" aria-label={nav.step.modifier ? `Next maneuver: ${nav.step.modifier}` : "Next maneuver"}>
+                <ManeuverIcon type={nav.step.type} modifier={nav.step.modifier} className="size-14 shrink-0 sm:size-16" />
+              </div>
+              <div className="min-w-0">
+                <p className="tnum text-3xl leading-none font-semibold sm:text-4xl">{formatMeters(nav.distanceToStepM)}</p>
+                {nav.step.name ? <p className="mt-1 truncate text-sm font-medium">{nav.step.name}</p> : null}
+              </div>
+            </>
+          ) : (
+            <><TriangleAlert className="size-9" aria-hidden /><p className="text-lg font-semibold">{offRoute ? (routing ? "Rerouting" : "Off route") : "Guidance unavailable"}</p></>
+          )}
         </div>
-
-        {nav?.nextStep && !nav.arrived ? (
-          <div className="mx-auto mt-2 flex w-full max-w-3xl items-center gap-2 border-t border-white/20 pt-2 text-xs opacity-80">
-            <span>then</span>
-            <ManeuverIcon
-              type={nav.nextStep.type}
-              modifier={nav.nextStep.modifier}
-              className="size-3.5 shrink-0"
-            />
-            <span className="truncate">{plain(nav.nextStep.text)}</span>
-          </div>
-        ) : null}
       </div>
 
-      {!position ? <p role="status" className="px-4 py-2 text-sm">Waiting for a current GPS location.</p> : null}
       {error ? <p role="alert" className="bg-destructive/10 px-4 py-2 text-sm text-destructive">{error}</p> : null}
       {offRoute ? (
-        <div
-          role="alert"
-          className="flex shrink-0 items-center gap-2 bg-[var(--caution)] px-4 py-2 text-sm font-medium text-black"
-        >
-          <TriangleAlert className="size-4 shrink-0" />
-          <span className="flex-1">You are {formatMeters(nav.offRouteM)} off the route.</span>
-          <Button size="sm" variant="secondary" disabled={routing || accuracy == null || accuracy > 50} onClick={() => { offRouteFixes.current.lastAttempt = Date.now(); onReroute(); }}>
-            {routing ? "Rerouting…" : "Reroute"}
+        <div role="status" className="flex shrink-0 items-center gap-2 bg-[var(--caution)] px-4 py-2 text-sm font-medium text-black">
+          <TriangleAlert className="size-4 shrink-0" aria-hidden />
+          <span className="flex-1">{routing ? "Updating the route…" : "You are off the route."}</span>
+          <Button size="sm" variant="secondary" disabled={routing || !reliableFix} onClick={() => { offRouteFixes.current.lastAttempt = Date.now(); onReroute(); }}>
+            Reroute
           </Button>
         </div>
       ) : null}
@@ -359,7 +390,7 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
       {/* ---- Map ---- */}
       <div className="relative min-h-0 flex-1">
         <MapContainer
-          center={[position?.lat ?? destination?.lat ?? 0, position?.lng ?? destination?.lng ?? 0]}
+          center={[position?.lat ?? routeStart?.lat ?? 0, position?.lng ?? routeStart?.lng ?? 0]}
           zoom={17}
           zoomControl={false}
           className={cn("size-full", layer.invertInDark && "map-invert")}
@@ -387,6 +418,7 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
             />
           ) : null}
 
+          {!reliableFix ? <CoarseLocation position={position} accuracy={accuracy} follow={following} recenter={recenter} /> : null}
           <SmoothWalker
             target={snapped}
             follow={following}
@@ -395,7 +427,12 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
           />
         </MapContainer>
 
-        <div className="pointer-events-none absolute right-3 bottom-3 z-[500] flex flex-col gap-2">
+        <div className="pointer-events-auto absolute left-3 bottom-6 z-[500]">
+          {reliableFix ? <SosButton position={livePosition} kind="safety" size={54} /> : (
+            <a href="tel:112" className="rounded-full bg-destructive px-3 py-2 text-sm font-semibold text-white" aria-label="Call emergency services at 112">SOS · 112</a>
+          )}
+        </div>
+        <div className="pointer-events-none absolute right-3 bottom-6 z-[500] flex flex-col gap-2">
           <Button
             variant="outline"
             size="icon"
@@ -420,47 +457,23 @@ export function NavigationView({ route, position, accuracy, layerId, onExit, onR
         </div>
       </div>
 
-      {/* ---- Trip footer ---- */}
-      <div className="shrink-0 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <div
-          className="mx-auto mb-3 h-1 w-full max-w-3xl overflow-hidden rounded-full bg-muted"
-          role="progressbar"
-          aria-valuenow={Math.round((nav?.progress ?? 0) * 100)}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-label="Trip progress"
-        >
-          <div
-            className="h-full rounded-full bg-primary transition-[width] duration-500"
-            style={{ width: `${(nav?.progress ?? 0) * 100}%` }}
-          />
-        </div>
-
+      {/* Compact ETA and distance, with a single clear exit. */}
+      <footer className="shrink-0 border-t border-border bg-card px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
         <div className="mx-auto flex w-full max-w-3xl items-center gap-4">
           <div className="min-w-0 flex-1">
-            <p className="tnum text-lg leading-none font-semibold">
-              {nav?.arrived ? "You are here" : formatMinutes(nav?.remainingMin)}
-            </p>
+            <p className="tnum text-xl leading-none font-semibold">{nav?.arrived ? "Arrived" : formatMinutes(offRoute ? null : nav?.remainingMin)}</p>
             <p className="tnum mt-1 text-xs text-muted-foreground">
-              {nav?.arrived
-                ? "Destination reached"
-                : `${formatMeters(nav?.remainingM)} · arrive ${etaFrom(nav?.remainingMin)}`}
+              {nav?.arrived ? "Destination reached" : nav && !offRoute
+                ? `${formatMeters(nav.remainingM)} · ${etaFrom(nav.remainingMin)}`
+                : "Live estimate unavailable"}
             </p>
           </div>
-
-          {nav?.arrived ? (
-            <Button onClick={onExit}>
-              <Flag className="size-4" />
-              Finish
-            </Button>
-          ) : (
-            <Button variant="destructive" onClick={onExit}>
-              <X className="size-4" />
-              End
-            </Button>
-          )}
+          <Button ref={focusExit} variant="outline" size="icon" onClick={onExit} aria-label="Exit navigation">
+            <X className="size-5" />
+          </Button>
         </div>
-      </div>
-    </div>
+      </footer>
+    </section>,
+    document.body,
   );
 }

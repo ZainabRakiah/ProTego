@@ -10,16 +10,11 @@ import {
 } from "react-leaflet";
 import L from "leaflet";
 import {
-  Loader2,
   Crosshair,
   Share2,
   Clock,
   Ruler,
   ShieldCheck,
-  Layers,
-  CornerUpRight,
-  Route as RouteIcon,
-  Compass,
   Play,
   Footprints,
   Car,
@@ -32,8 +27,6 @@ import { Separator } from "@/components/ui/misc";
 import { RoutePlanner, initialWaypoints } from "@/components/RoutePlanner";
 import { SosButton } from "@/components/SosButton";
 import { LayerSwitcher } from "@/components/LayerSwitcher";
-import { AreaPanel } from "@/components/AreaPanel";
-import { ManeuverIcon } from "@/components/ManeuverIcon";
 import { NavigationView } from "@/components/NavigationView";
 import { routeBands } from "@/lib/navigation";
 import { api } from "@/lib/api";
@@ -131,12 +124,8 @@ export default function MapPage() {
   );
   const layer = getLayer(layerId);
 
-  // Which side panel is showing on mobile, where the map takes the full width.
-  const [panel, setPanel] = React.useState("route");
-
   const [navigating, setNavigating] = React.useState(false);
   const plan = React.useRef(null);
-  const mapCard = React.useRef(null);
   const rerouteRequest = React.useRef(null);
   const [rerouteError, setRerouteError] = React.useState(null);
 
@@ -149,9 +138,6 @@ export default function MapPage() {
   }
 
   React.useEffect(() => () => rerouteRequest.current?.abort(), []);
-  React.useEffect(() => {
-    if (navigating) mapCard.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [navigating]);
 
   // Once a stop has actually been reached, don't send the traveller back to it.
   React.useEffect(() => {
@@ -180,12 +166,12 @@ export default function MapPage() {
   const resolvedStops = React.useMemo(() => {
     return waypoints.map((wp, i) => {
       if (wp.live) {
-        return position ? { ...position, label: "Your live location", index: i, live: true } : null;
+        return position && !geoError ? { ...position, label: "Your live location", index: i, live: true } : null;
       }
       if (wp.point) return { ...wp.point, label: wp.text, index: i };
       return null;
     });
-  }, [waypoints, position]);
+  }, [waypoints, position, geoError]);
 
   const placedStops = resolvedStops.filter(Boolean);
 
@@ -227,7 +213,6 @@ export default function MapPage() {
       if (res.osrm_error || !(res.route?.length >= 2)) throw new Error("Road routing is unavailable. Try again; an estimated straight line is not suitable for navigation.");
       plan.current = { mode: travelMode, remaining: placedStops.slice(1).map(({ lat, lng }) => ({ lat, lng })) };
       setRoute(res);
-      setPanel("route");
     } catch (err) {
       setRouteError(err.message);
       setRoute(null);
@@ -324,6 +309,23 @@ export default function MapPage() {
   );
 
 
+  if (navigating && route) {
+    return (
+      <NavigationView
+        route={route}
+        position={geoError || (position && !isInIndia(position)) ? null : position}
+        accuracy={accuracy}
+        geoError={geoError || (position && !isInIndia(position) ? "ProTego safety routing currently covers India only." : null)}
+        onRetryLocation={retryLocation}
+        layerId={layerId}
+        onExit={endNavigation}
+        onReroute={rerouteFromHere}
+        routing={routing}
+        error={rerouteError}
+      />
+    );
+  }
+
   return (
     <div className="animate-rise space-y-4 sm:space-y-5">
       <header className="flex flex-wrap items-end justify-between gap-3">
@@ -392,7 +394,6 @@ export default function MapPage() {
               onRetryLocation={retryLocation}
             />
             </fieldset>
-            {navigating ? <p className="text-xs text-muted-foreground">End navigation to edit your trip.</p> : null}
 
             {routeError ? (
               <p
@@ -415,36 +416,9 @@ export default function MapPage() {
         </Card>
       </div>
 
-      {/* Panel switcher — only meaningful below lg, where panels stack. */}
-      <div className="flex gap-1 rounded-lg border border-border/70 bg-muted/40 p-1 lg:hidden">
-        {[
-          { id: "route", label: "Summary", icon: RouteIcon },
-          { id: "area", label: "Area Details", icon: Compass },
-        ].map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setPanel(id)}
-            aria-pressed={panel === id}
-            className={cn(
-              "flex flex-1 items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
-              "focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-              panel === id
-                ? "bg-card text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <Icon className="size-4" />
-            {label}
-          </button>
-        ))}
-      </div>
-
-      <div className="grid gap-4 lg:grid-cols-[minmax(320px,360px)_1fr] lg:gap-5">
+      <div className={cn("grid gap-4 lg:gap-5", route ? "lg:grid-cols-[minmax(320px,360px)_1fr]" : "grid-cols-1")}>
         {/* ---- Side column ---- */}
-        <div className="space-y-4">
-          <div className={cn(panel === "route" ? "block" : "hidden", "space-y-4 lg:block")}>
-            {route ? (
+        {route ? (
               <Card>
                 <CardHeader className="flex-row items-center justify-between space-y-0">
                   <CardTitle>Route summary</CardTitle>
@@ -453,21 +427,6 @@ export default function MapPage() {
                   </Badge>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <Button
-                    size="lg"
-                    className="w-full"
-                    onClick={() => {
-                      if (navigating) endNavigation();
-                      else {
-                        setNavigating(true);
-                        setRerouteError(null);
-                      }
-                    }}
-                    disabled={!route.route?.length || (!navigating && (!position || geoError || routing || accuracy == null || accuracy > 50))}
-                  >
-                    <Play className="size-4" />
-                    {navigating ? "End navigation" : "Start navigation"}
-                  </Button>
 
                   <div className="grid grid-cols-3 gap-2">
                     <Metric icon={ShieldCheck} label="Safety" value={overall ?? "—"} />
@@ -521,83 +480,13 @@ export default function MapPage() {
                     </>
                   ) : null}
 
-                  {route.instructions?.length ? (
-                    <>
-                      <Separator />
-                      <div>
-                        <p className="mb-2 text-xs font-medium text-muted-foreground">
-                          Turn by turn
-                        </p>
-                        <div className="max-h-64 space-y-3 overflow-y-auto pr-1">
-                          {(route.leg_instructions ?? [{ leg: 0, steps: route.instructions }]).map(
-                            (legGroup) => {
-                              const legCount = route.legs?.length ?? 1;
-                              const from = legGroup.leg === 0 ? "A" : String(legGroup.leg);
-                              const to =
-                                legGroup.leg + 1 === legCount ? "B" : String(legGroup.leg + 1);
-                              return (
-                                <div key={legGroup.leg}>
-                                  {legCount > 1 ? (
-                                    <p className="mb-1.5 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-                                      {from} → {to}
-                                    </p>
-                                  ) : null}
-                                  <ol className="space-y-1.5">
-                                    {legGroup.steps.map((step, i) => {
-                                      // Steps are objects now (live navigation needs the
-                                      // maneuver coordinates); the flat `instructions`
-                                      // fallback is still plain strings.
-                                      const isText = typeof step === "string";
-                                      const text = isText ? step : step.text;
-                                      return (
-                                        <li key={i} className="flex gap-2.5 text-sm">
-                                          {isText ? (
-                                            <CornerUpRight className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                                          ) : (
-                                            <ManeuverIcon
-                                              type={step.type}
-                                              modifier={step.modifier}
-                                              className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
-                                            />
-                                          )}
-                                          <span className="text-muted-foreground">{text}</span>
-                                        </li>
-                                      );
-                                    })}
-                                  </ol>
-                                </div>
-                              );
-                            },
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  ) : null}
                 </CardContent>
               </Card>
-            ) : null}
-          </div>
-
-          <div className={cn(panel === "area" ? "block" : "hidden", "lg:block")}>
-            <AreaPanel position={placedStops.at(-1) ?? position ?? FALLBACK_POSITION} />
-          </div>
-        </div>
+        ) : null}
 
         {/* ---- Map ---- */}
         <Card className="overflow-hidden p-0 lg:order-none">
-          <div ref={mapCard} className={cn("relative h-[58vh] min-h-[360px] sm:h-[64vh] lg:h-[calc(100dvh-11rem)] lg:min-h-[560px]", navigating && "min-h-[480px]")}>
-            {navigating && route ? (
-              <NavigationView
-                route={route}
-                position={geoError ? null : position}
-                accuracy={accuracy}
-                layerId={layerId}
-                onExit={endNavigation}
-                onReroute={rerouteFromHere}
-                routing={routing}
-                error={rerouteError}
-              />
-            ) : (<>
+          <div className="relative h-[58vh] min-h-[360px] sm:h-[64vh] lg:h-[calc(100dvh-11rem)] lg:min-h-[560px]" aria-label="Route preview map">
             <MapContainer
               center={[here.lat, here.lng]}
               zoom={14}
@@ -674,11 +563,28 @@ export default function MapPage() {
 
               <FitBounds points={route?.route} />
               <Recenter position={position} trigger={recenterTick} />
-              <ResizeHandler dep={panel} />
+              <ResizeHandler dep={Boolean(route)} />
             </MapContainer>
 
             {/* Floating controls sit above Leaflet's own panes (z-index 400). */}
             <div className="pointer-events-none absolute inset-x-2 bottom-2 z-[500] flex items-end justify-between gap-2 sm:inset-x-3 sm:bottom-3">
+              <div className="flex min-w-0 flex-col items-start gap-2">
+                {route?.route?.length >= 2 && !route.osrm_error ? (
+                  <Button
+                    size="lg"
+                    className="pointer-events-auto rounded-full shadow-lg"
+                    aria-label="Start navigation"
+                    onClick={() => {
+                      setRerouteError(null);
+                      setNavigating(true);
+                      if (!position || geoError) retryLocation();
+                    }}
+                    disabled={routing}
+                  >
+                    <Play className="size-5" />
+                    Start
+                  </Button>
+                ) : null}
               <div className="surface pointer-events-auto flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border/70 px-2.5 py-1.5 text-[11px] sm:px-3 sm:py-2 sm:text-xs">
                 {["safe", "caution", "risk"].map((b) => (
                   <span key={b} className="flex items-center gap-1.5">
@@ -691,6 +597,7 @@ export default function MapPage() {
                 ))}
               </div>
 
+              </div>
               <div className="pointer-events-auto flex flex-col gap-2">
                 <LayerSwitcher value={layerId} onChange={setLayerId} />
                 <Button
@@ -705,7 +612,6 @@ export default function MapPage() {
                 </Button>
               </div>
             </div>
-            </>)}
           </div>
         </Card>
       </div>
