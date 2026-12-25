@@ -350,14 +350,14 @@ export default function AccidentRescue() {
               If this is a false alarm, press cancel immediately.
             </p>
 
-            <div className="flex gap-3">
-              <Button variant="outline" size="lg" className="w-full" onClick={cancelSosCountdown}>
+            <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+              <Button variant="outline" size="lg" className="min-w-0 w-full" onClick={cancelSosCountdown}>
                 Cancel SOS
               </Button>
               <Button
                 variant="destructive"
                 size="lg"
-                className="w-full font-bold bg-red-600 hover:bg-red-700"
+                className="min-w-0 w-full font-bold bg-red-600 hover:bg-red-700"
                 onClick={() => {
                   setSosActive(false);
                   triggerAccidentSos();
