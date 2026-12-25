@@ -15,8 +15,8 @@ import {
   formatMeters,
   formatMinutes,
   etaFrom,
+  shouldReroute,
 } from "@/lib/navigation";
-import { useFullscreenRoute } from "@/lib/useFullscreenRoute";
 import { BAND_META, cn, normalizeScore, safetyBand } from "@/lib/utils";
 
 const OFF_ROUTE_M = 60;
@@ -36,7 +36,7 @@ function plain(text) {
  * Re-rendering at 60fps would reconcile every polyline on the map each frame,
  * which costs far more than the animation is worth.
  */
-function SmoothWalker({ target, follow, onUserPan }) {
+function SmoothWalker({ target, follow, recenter, onUserPan }) {
   const map = useMap();
   const markerRef = React.useRef(null);
   const rafRef = React.useRef(null);
@@ -84,7 +84,11 @@ function SmoothWalker({ target, follow, onUserPan }) {
 
   // Start a new tween whenever a fix moves the target.
   React.useEffect(() => {
-    if (!target || !markerRef.current) return undefined;
+    if (!markerRef.current) return undefined;
+    if (!target) {
+      markerRef.current.setOpacity(0);
+      return undefined;
+    }
 
     const t = tween.current;
     const prev = t.current;
@@ -144,21 +148,21 @@ function SmoothWalker({ target, follow, onUserPan }) {
       const p = tween.current.current;
       map.setView([p.lat, p.lng], Math.max(map.getZoom(), 17), { animate: true });
     }
-  }, [follow, map]);
+  }, [follow, recenter, map]);
 
   return null;
 }
 
 /**
- * Full-screen walking navigation.
+ * Live navigation within the original route map.
  *
  * Takes the live GPS position from the parent, projects it onto the route, and
  * shows the current maneuver with a live distance countdown — the map-follows-you,
  * voice-prompted experience rather than a static list of directions.
  */
-export function NavigationView({ route, position, layerId, onExit, onReroute }) {
-  // Navigation owns the whole screen; the page behind it must not scroll.
-  useFullscreenRoute();
+export function NavigationView({ route, position, accuracy, layerId, onExit, onReroute, routing, error }) {
+  const offRouteFixes = React.useRef({ count: 0, lastFix: null, lastAttempt: 0 });
+  const [recenter, setRecenter] = React.useState(0);
 
   const [muted, setMuted] = React.useState(
     () => localStorage.getItem("protego.nav.muted") === "1",
@@ -177,7 +181,36 @@ export function NavigationView({ route, position, layerId, onExit, onReroute }) 
     [index, position?.lat, position?.lng],
   );
 
-  const nav = React.useMemo(() => navigationState(index, located), [index, located]);
+  const nav = React.useMemo(() => {
+    const speed = route?.duration_min > 0
+      ? Math.max(1, (index?.total ?? 0) / 1000 / route.duration_min * 60)
+      : 4.8;
+    const result = navigationState(index, located, speed);
+    return result && { ...result, arrived: result.arrived && accuracy != null && accuracy <= 35 };
+  }, [index, located, route?.duration_min, accuracy]);
+
+  React.useEffect(() => {
+    offRouteFixes.current.count = 0;
+    spokenFor.current = { index: -1, near: false };
+  }, [route]);
+
+  React.useEffect(() => {
+    const state = offRouteFixes.current;
+    // Count only successive GPS samples, not renders or network changes.
+    if (!position) {
+      state.count = 0;
+      state.lastFix = null;
+      return;
+    }
+    if (state.lastFix === position) return;
+    state.lastFix = position;
+    const result = shouldReroute(state, nav?.offRouteM, accuracy, Date.now(), routing);
+    state.count = result.count;
+    if (result.reroute) {
+      state.lastAttempt = Date.now();
+      onReroute();
+    }
+  }, [position, accuracy, nav?.offRouteM, routing, onReroute]);
 
   /*
    * Draw the walker on the route rather than at the raw fix. GPS wanders 10-30m
@@ -269,7 +302,7 @@ export function NavigationView({ route, position, layerId, onExit, onReroute }) 
   const stepText = nav?.step ? plain(nav.step.text) : "Follow the route";
 
   return (
-    <div className="fixed inset-0 z-[100] flex flex-col bg-background">
+    <div className="absolute inset-0 flex min-h-0 flex-col overflow-hidden bg-background">
       {/* ---- Maneuver banner ---- */}
       <div className="shrink-0 bg-primary px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 text-primary-foreground">
         <div className="mx-auto flex w-full max-w-3xl items-center gap-4">
@@ -308,6 +341,8 @@ export function NavigationView({ route, position, layerId, onExit, onReroute }) 
         ) : null}
       </div>
 
+      {!position ? <p role="status" className="px-4 py-2 text-sm">Waiting for a current GPS location.</p> : null}
+      {error ? <p role="alert" className="bg-destructive/10 px-4 py-2 text-sm text-destructive">{error}</p> : null}
       {offRoute ? (
         <div
           role="alert"
@@ -315,8 +350,8 @@ export function NavigationView({ route, position, layerId, onExit, onReroute }) 
         >
           <TriangleAlert className="size-4 shrink-0" />
           <span className="flex-1">You are {formatMeters(nav.offRouteM)} off the route.</span>
-          <Button size="sm" variant="secondary" onClick={onReroute}>
-            Reroute
+          <Button size="sm" variant="secondary" disabled={routing || accuracy == null || accuracy > 50} onClick={() => { offRouteFixes.current.lastAttempt = Date.now(); onReroute(); }}>
+            {routing ? "Rerouting…" : "Reroute"}
           </Button>
         </div>
       ) : null}
@@ -355,6 +390,7 @@ export function NavigationView({ route, position, layerId, onExit, onReroute }) 
           <SmoothWalker
             target={snapped}
             follow={following}
+            recenter={recenter}
             onUserPan={() => setFollowing(false)}
           />
         </MapContainer>
@@ -370,17 +406,17 @@ export function NavigationView({ route, position, layerId, onExit, onReroute }) 
           >
             {muted ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
           </Button>
-          {!following ? (
-            <Button
-              size="icon"
-              className="pointer-events-auto shadow-lg"
-              onClick={() => setFollowing(true)}
-              aria-label="Resume following my location"
-              title="Re-centre"
-            >
-              <Crosshair className="size-4" />
-            </Button>
-          ) : null}
+          <Button
+            size="icon"
+            className="pointer-events-auto shadow-lg"
+            disabled={!position}
+            onClick={() => { setFollowing(true); setRecenter((n) => n + 1); }}
+            aria-label="Recenter and follow my location"
+            title="Re-centre"
+            aria-pressed={following}
+          >
+            <Crosshair className="size-4" />
+          </Button>
         </div>
       </div>
 
