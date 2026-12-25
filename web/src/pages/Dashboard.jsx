@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/misc";
 import { SafetyMeter } from "@/components/SafetyMeter";
+import { AreaPanel } from "@/components/AreaPanel";
 import { SosButton } from "@/components/SosButton";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -61,7 +62,7 @@ const SHORTCUTS = [
 export default function Dashboard() {
   const { user } = useAuth();
   const { position, error: geoError, loading: geoLoading } = useGeolocation();
-  const here = position ?? FALLBACK_POSITION;
+  const here = !geoError && position ? position : FALLBACK_POSITION;
 
   const [safety, setSafety] = React.useState(null);
   const [hospitals, setHospitals] = React.useState(null);
@@ -123,7 +124,7 @@ export default function Dashboard() {
                 <MapPin className="size-3.5" />
                 {geoLoading
                   ? "Locating…"
-                  : position
+                  : position && !geoError
                     ? `${here.lat.toFixed(4)}, ${here.lng.toFixed(4)}`
                     : "City centre (location unavailable)"}
               </CardDescription>
@@ -229,11 +230,12 @@ export default function Dashboard() {
         </div>
       </section>
 
-      {/* ---- Nearby help ---- */}
-      <Card>
+      {/* ---- Nearby help and local area details ---- */}
+      <section aria-label="Nearby hospitals and area details" className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+        <Card className="min-w-0">
         <CardHeader>
           <CardTitle>Nearest hospitals</CardTitle>
-          <CardDescription>Ranked by straight-line distance from you.</CardDescription>
+          <CardDescription>{position && !geoError ? "Ranked by straight-line distance from you." : "Ranked from the city centre while your location is unavailable."}</CardDescription>
         </CardHeader>
         <CardContent>
           {loading ? (
@@ -260,7 +262,9 @@ export default function Dashboard() {
             </p>
           )}
         </CardContent>
-      </Card>
+        </Card>
+        <div className="min-w-0"><AreaPanel position={here} /></div>
+      </section>
     </div>
   );
 }
