@@ -2,7 +2,6 @@ import * as React from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { Toaster } from "sonner";
 import { AppShell } from "@/components/AppShell";
-import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { useAuth, AuthProvider } from "@/lib/auth";
 // gsap and the WebGL shader are only used by the sign-in screen, so they load
 // with it rather than weighing down every other page.
@@ -67,18 +66,6 @@ function Routing() {
         }
       />
 
-      {/* Route planning is map-first and does not use dashboard chrome. */}
-      <Route
-        path="/map"
-        element={
-          <RequireAuth>
-            <ErrorBoundary resetKey="/map">
-              <MapPage />
-            </ErrorBoundary>
-          </RequireAuth>
-        }
-      />
-
       <Route
         element={
           <RequireAuth>
@@ -87,6 +74,7 @@ function Routing() {
         }
       >
         <Route index element={<Dashboard />} />
+        <Route path="map" element={<MapPage />} />
         <Route path="accident" element={<AccidentRescue />} />
         <Route path="contacts" element={<Contacts />} />
         <Route path="evidence" element={<Evidence />} />
