@@ -133,7 +133,7 @@ export function navigationState(index, located, speedKmh = 4.8) {
     nextStep: next,
     distanceToStepM: distanceToStep,
     progress: total > 0 ? Math.min(1, along / total) : 0,
-    arrived: remainingM < 25,
+    arrived: remainingM < 25 && located.offRouteM < 25,
   };
 }
 
@@ -264,4 +264,12 @@ export function etaFrom(minutes) {
     hour: "numeric",
     minute: "2-digit",
   });
+}
+
+/** Require two accurate off-route fixes and rate-limit automatic API requests. */
+export function shouldReroute(state, offRouteM, accuracy, now, routing) {
+  const reliable = Number.isFinite(accuracy) && accuracy <= 35;
+  const offRoute = reliable && offRouteM > Math.max(60, accuracy * 2);
+  const count = offRoute ? state.count + 1 : 0;
+  return { count, reroute: count >= 2 && !routing && (!state.lastAttempt || now - state.lastAttempt >= 20000) };
 }
