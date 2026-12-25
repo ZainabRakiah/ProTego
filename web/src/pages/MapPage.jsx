@@ -37,7 +37,7 @@ import { ManeuverIcon } from "@/components/ManeuverIcon";
 import { NavigationView } from "@/components/NavigationView";
 import { routeBands } from "@/lib/navigation";
 import { api } from "@/lib/api";
-import { FALLBACK_POSITION, isInIndia, useGeolocation } from "@/lib/geo";
+import { FALLBACK_POSITION, haversineKm, isInIndia, useGeolocation } from "@/lib/geo";
 import { DEFAULT_LAYER_ID, getLayer } from "@/lib/mapLayers";
 import { BAND_META, cn, formatDistance, normalizeScore, safetyBand } from "@/lib/utils";
 
@@ -135,6 +135,30 @@ export default function MapPage() {
   const [panel, setPanel] = React.useState("route");
 
   const [navigating, setNavigating] = React.useState(false);
+  const plan = React.useRef(null);
+  const mapCard = React.useRef(null);
+  const rerouteRequest = React.useRef(null);
+  const [rerouteError, setRerouteError] = React.useState(null);
+
+  function endNavigation() {
+    rerouteRequest.current?.abort();
+    rerouteRequest.current = null;
+    setRouting(false);
+    setRerouteError(null);
+    setNavigating(false);
+  }
+
+  React.useEffect(() => () => rerouteRequest.current?.abort(), []);
+  React.useEffect(() => {
+    if (navigating) mapCard.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [navigating]);
+
+  // Once a stop has actually been reached, don't send the traveller back to it.
+  React.useEffect(() => {
+    if (!navigating || !position || geoError || !(accuracy <= 35) || accuracy == null) return;
+    const rest = plan.current?.remaining;
+    if (rest?.length > 1 && haversineKm(position, rest[0]) < 0.04) rest.shift();
+  }, [navigating, position, accuracy, geoError]);
   const [travelMode, setTravelMode] = React.useState(
     () => localStorage.getItem(MODE_KEY) ?? "walk",
   );
@@ -167,6 +191,7 @@ export default function MapPage() {
 
   async function findRoute(e) {
     e?.preventDefault();
+    if (navigating || routing) return;
 
     // Every row except an empty start must resolve to a real place.
     const missing = resolvedStops.findIndex((p) => p === null);
@@ -199,13 +224,10 @@ export default function MapPage() {
         placedStops.map(({ lat, lng }) => ({ lat, lng })),
         { mode: travelMode },
       );
+      if (res.osrm_error || !(res.route?.length >= 2)) throw new Error("Road routing is unavailable. Try again; an estimated straight line is not suitable for navigation.");
+      plan.current = { mode: travelMode, remaining: placedStops.slice(1).map(({ lat, lng }) => ({ lat, lng })) };
       setRoute(res);
       setPanel("route");
-      if (res.osrm_error) {
-        toast.warning("Using a straight-line estimate", {
-          description: "The OSRM routing service was unreachable, so distances are approximate.",
-        });
-      }
     } catch (err) {
       setRouteError(err.message);
       setRoute(null);
@@ -219,19 +241,28 @@ export default function MapPage() {
    * and destination. Used when they drift off the drawn route.
    */
   async function rerouteFromHere() {
-    if (!position || placedStops.length < 2) return;
-    const rest = placedStops.slice(1).map(({ lat, lng }) => ({ lat, lng }));
+    if (!navigating || rerouteRequest.current || !plan.current?.remaining.length ||
+        !position || !isInIndia(position) || geoError || accuracy == null || accuracy > 50) return;
+    const request = new AbortController();
+    rerouteRequest.current = request;
+    setRerouteError(null);
     setRouting(true);
     try {
-      const res = await api.safestRoute([{ lat: position.lat, lng: position.lng }, ...rest], {
-        mode: travelMode,
-      });
+      const res = await api.safestRoute(
+        [{ lat: position.lat, lng: position.lng }, ...plan.current.remaining],
+        { mode: plan.current.mode, signal: request.signal },
+      );
+      if (res.osrm_error || !(res.route?.length >= 2)) throw new Error("Road routing unavailable. Previous route retained; retry when connected.");
+      if (request.signal.aborted) return;
       setRoute(res);
       toast.success("Route updated from your current location");
     } catch (err) {
-      toast.error("Could not reroute", { description: err.message });
+      if (!request.signal.aborted) setRerouteError(err.message);
     } finally {
-      setRouting(false);
+      if (rerouteRequest.current === request) {
+        rerouteRequest.current = null;
+        setRouting(false);
+      }
     }
   }
 
@@ -292,17 +323,6 @@ export default function MapPage() {
     [route],
   );
 
-  if (navigating && route) {
-    return (
-      <NavigationView
-        route={route}
-        position={position}
-        layerId={layerId}
-        onExit={() => setNavigating(false)}
-        onReroute={rerouteFromHere}
-      />
-    );
-  }
 
   return (
     <div className="animate-rise space-y-4 sm:space-y-5">
@@ -339,7 +359,8 @@ export default function MapPage() {
                     type="button"
                     role="radio"
                     aria-checked={travelMode === id}
-                    onClick={() => setTravelMode(id)}
+                    disabled={navigating || routing}
+                    onClick={() => { setTravelMode(id); setRoute(null); }}
                     className={cn(
                       "flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
                       "focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
@@ -358,9 +379,10 @@ export default function MapPage() {
               </span>
             </div>
 
+            <fieldset disabled={navigating || routing} className="min-w-0">
             <RoutePlanner
               waypoints={waypoints}
-              onChange={setWaypoints}
+              onChange={(next) => { if (!navigating && !routing) { setWaypoints(next); setRoute(null); } }}
               onSubmit={findRoute}
               routing={routing}
               position={position}
@@ -369,6 +391,8 @@ export default function MapPage() {
               geoLoading={geoLoading}
               onRetryLocation={retryLocation}
             />
+            </fieldset>
+            {navigating ? <p className="text-xs text-muted-foreground">End navigation to edit your trip.</p> : null}
 
             {routeError ? (
               <p
@@ -432,11 +456,17 @@ export default function MapPage() {
                   <Button
                     size="lg"
                     className="w-full"
-                    onClick={() => setNavigating(true)}
-                    disabled={!route.route?.length}
+                    onClick={() => {
+                      if (navigating) endNavigation();
+                      else {
+                        setNavigating(true);
+                        setRerouteError(null);
+                      }
+                    }}
+                    disabled={!route.route?.length || (!navigating && (!position || geoError || routing || accuracy == null || accuracy > 50))}
                   >
                     <Play className="size-4" />
-                    Start navigation
+                    {navigating ? "End navigation" : "Start navigation"}
                   </Button>
 
                   <div className="grid grid-cols-3 gap-2">
@@ -555,7 +585,19 @@ export default function MapPage() {
 
         {/* ---- Map ---- */}
         <Card className="overflow-hidden p-0 lg:order-none">
-          <div className="relative h-[58vh] min-h-[360px] sm:h-[64vh] lg:h-[calc(100dvh-11rem)] lg:min-h-[560px]">
+          <div ref={mapCard} className={cn("relative h-[58vh] min-h-[360px] sm:h-[64vh] lg:h-[calc(100dvh-11rem)] lg:min-h-[560px]", navigating && "min-h-[480px]")}>
+            {navigating && route ? (
+              <NavigationView
+                route={route}
+                position={geoError ? null : position}
+                accuracy={accuracy}
+                layerId={layerId}
+                onExit={endNavigation}
+                onReroute={rerouteFromHere}
+                routing={routing}
+                error={rerouteError}
+              />
+            ) : (<>
             <MapContainer
               center={[here.lat, here.lng]}
               zoom={14}
@@ -663,6 +705,7 @@ export default function MapPage() {
                 </Button>
               </div>
             </div>
+            </>)}
           </div>
         </Card>
       </div>
